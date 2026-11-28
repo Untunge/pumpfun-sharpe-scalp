@@ -46,7 +46,7 @@ const PARAMS = {
   // much SOL in total, at least this many distinct non-creator buyers.
   launchMaxAgeSlots: 120,
   launchMaxCreatorBuySol: 2,
-  launchMinBuyers: 3,
+  launchMinBuyers: 4,
   launchStakeSol: 0.08,
   // Smallest single buy worth paying the tx fee for.
   minBuySol: 0.02,
