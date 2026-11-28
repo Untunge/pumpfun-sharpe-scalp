@@ -39,13 +39,12 @@ const SOL = 1_000_000_000; // lamports per SOL, as a plain number for arithmetic
 
 const PARAMS = {
   // Breakout entry: real SOL reserve crossing this (SOL) for the first time.
-  breakoutRealSol: 20,
+  // Set very high to disable the breakout family (test: launch-only).
+  breakoutRealSol: 1e9,
   breakoutStakeSol: 0.12,
   // Launch entry: age at most this many slots, creator buys at most this
   // much SOL in total, at least this many distinct non-creator buyers.
-  // Set to 0 to disable the launch family (test: are its small, cap-limited
-  // trades worth their tx-fee share?).
-  launchMaxAgeSlots: 0,
+  launchMaxAgeSlots: 120,
   launchMaxCreatorBuySol: 2,
   launchMinBuyers: 3,
   launchStakeSol: 0.05,
