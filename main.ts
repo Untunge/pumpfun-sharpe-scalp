@@ -13,12 +13,12 @@
 //     genuine launch, not a bundled dump. Buy it small; the per-reply size cap
 //     keeps the stake tiny on young curves anyway.
 //
-// Exits are the same for both: a tight stop-loss, a trailing stop that arms
-// once the position is ahead and locks in the run, a far take-profit, and a
-// short time limit. No fixed small take-profit: the dev data shows the edge
-// lives in the few coins that run a long way, while the stop and the trail
-// cap every loser. Most capital stays in cash, so hourly equity moves stay
-// small and smooth, and no single coin can dominate the run.
+// Exits are the same for both: a quick small take-profit, a tight stop-loss,
+// and a short time limit. The dev data, replayed with the harness's 2-slot
+// fill latency, shows riding winners gives its gains back before the trailing
+// stop can bank them, while the first small move is the one most often kept.
+// Most capital stays in cash, so hourly equity moves stay small and smooth,
+// and no single coin can dominate the run.
 //
 // Everything here is a pure function of the batches the harness sends: no clock,
 // no environment reads, no randomness, and iteration only over insertion-ordered
@@ -49,13 +49,16 @@ const PARAMS = {
   launchStakeSol: 0.05,
   // Smallest single buy worth paying the tx fee for.
   minBuySol: 0.01,
-  // Exits, as fractions of cost / peak value.
-  takeProfit: 1.0,
-  stopLoss: 0.07,
-  trailArm: 0.06,
+  // Exits, as fractions of cost / peak value. Quick, small take-profit and
+  // stop-loss with a short hold: under the harness's 2-slot fill latency the
+  // dev data shows riding winners gives its gains back, while banking the
+  // first small move and cutting fast loses least per trade.
+  takeProfit: 0.08,
+  stopLoss: 0.05,
+  trailArm: 10,
   trailDrop: 0.04,
   // Slots a position may be held before it is sold regardless.
-  maxHoldSlots: 3000,
+  maxHoldSlots: 300,
   // After an exit, ignore the coin for this many slots; at most this many
   // entries per coin over the whole run.
   cooldownSlots: 300,
