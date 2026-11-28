@@ -14,13 +14,11 @@
 //     keeps the stake tiny on young curves anyway.
 //
 // Exits are the same for both: a quick small take-profit, a tight stop-loss,
-// a short time limit, and an instant exit when the creator sells after entry
-// or a single big seller hits — both are dump signals on young curves. The
-// dev data, replayed with the harness's 2-slot fill latency, shows riding
-// winners gives its gains back before the trailing stop can bank them, while
-// the first small move is the one most often kept. Most capital stays in
-// cash, so hourly equity moves stay small and smooth, and no single coin
-// can dominate the run.
+// and a short time limit. The dev data, replayed with the harness's 2-slot
+// fill latency, shows riding winners gives its gains back before the trailing
+// stop can bank them, while the first small move is the one most often kept.
+// Most capital stays in cash, so hourly equity moves stay small and smooth,
+// and no single coin can dominate the run.
 //
 // Everything here is a pure function of the batches the harness sends: no clock,
 // no environment reads, no randomness, and iteration only over insertion-ordered
@@ -49,9 +47,9 @@ const PARAMS = {
   launchMaxAgeSlots: 120,
   launchMaxCreatorBuySol: 2,
   launchMinBuyers: 3,
-  launchStakeSol: 0.05,
+  launchStakeSol: 0.08,
   // Smallest single buy worth paying the tx fee for.
-  minBuySol: 0.01,
+  minBuySol: 0.02,
   // Exits, as fractions of cost / peak value. Quick, small take-profit and
   // stop-loss with a short hold: under the harness's 2-slot fill latency the
   // dev data shows riding winners gives its gains back, while banking the
@@ -66,8 +64,7 @@ const PARAMS = {
   // entries per coin over the whole run.
   cooldownSlots: 300,
   maxEntriesPerCoin: 2,
-  // Exit when the creator dumps after entry, or a single big seller hits.
-  bigSellSol: 0.5,
+  // Slippage tolerance, bps.
   buySlippageBps: 1500,
   sellSlippageBps: 10_000,
 } as const;
@@ -88,12 +85,6 @@ interface CurveTape {
   buyers: Set<string>;
   /** Whether the launch entry already fired on this curve. */
   launchFired: boolean;
-  /** Whether the creator has ever sold (a rug signal). */
-  creatorSold: boolean;
-  /** Slot of the latest creator sell, if any. */
-  lastCreatorSellSlot: number;
-  /** Slot of the latest single sell of at least bigSellSol SOL, if any. */
-  lastBigSellSlot: number;
   entries: number;
   lastExitSlot: number;
   lastBuyAttemptSlot: number;
@@ -121,9 +112,6 @@ function tapeOf(mint: Pubkey): CurveTape {
       creatorBuySol: 0,
       buyers: new Set<string>(),
       launchFired: false,
-      creatorSold: false,
-      lastCreatorSellSlot: -1_000_000_000,
-      lastBigSellSlot: -1_000_000_000,
       entries: 0,
       lastExitSlot: -1_000_000_000,
       lastBuyAttemptSlot: -1_000_000_000,
@@ -169,12 +157,6 @@ await runBot({
         if (e.is_buy) {
           if (e.user === t.creator) t.creatorBuySol += sol;
           else t.buyers.add(e.user);
-        } else {
-          if (e.user === t.creator) {
-            t.creatorSold = true;
-            t.lastCreatorSellSlot = e.slot;
-          }
-          if (sol >= p.bigSellSol) t.lastBigSellSlot = e.slot;
         }
       } else {
         t.complete = true;
@@ -207,16 +189,11 @@ await runBot({
       const stopLoss = valueSol <= costSol * (1 - p.stopLoss);
       const trailing = info.trailArmed && valueSol <= info.peakValueSol * (1 - p.trailDrop);
       const stale = batch.slot - info.entrySlot > p.maxHoldSlots;
-      const tape = tapes.get(mint);
-      const creatorDumped =
-        tape !== undefined && tape.lastCreatorSellSlot >= info.entrySlot;
-      const bigSell =
-        tape !== undefined && tape.lastBigSellSlot >= info.entrySlot;
       // A sell already sent for this position is still resolving: wait for its
       // fill before sending another, so a failed sell can be retried instead
       // of stranding the position.
       if (batch.slot - info.exitSentSlot < 10) continue;
-      if (takeProfit || stopLoss || trailing || stale || creatorDumped || bigSell) {
+      if (takeProfit || stopLoss || trailing || stale) {
         if (orders.length >= maxOrders) break;
         orders.push({
           side: 'sell',
@@ -225,7 +202,8 @@ await runBot({
           max_slippage_bps: p.sellSlippageBps,
         });
         info.exitSentSlot = batch.slot;
-        if (tape !== undefined) tape.lastExitSlot = batch.slot;
+        const tape = tapeOf(mint);
+        tape.lastExitSlot = batch.slot;
       }
     }
 
@@ -252,7 +230,6 @@ await runBot({
         stakeSol = p.breakoutStakeSol;
       } else if (
         !t.launchFired &&
-        !t.creatorSold &&
         batch.slot - t.createdSlot <= p.launchMaxAgeSlots &&
         t.creatorBuySol <= p.launchMaxCreatorBuySol &&
         t.buyers.size >= p.launchMinBuyers &&
