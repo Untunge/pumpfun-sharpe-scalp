@@ -43,7 +43,9 @@ const PARAMS = {
   breakoutStakeSol: 0.12,
   // Launch entry: age at most this many slots, creator buys at most this
   // much SOL in total, at least this many distinct non-creator buyers.
-  launchMaxAgeSlots: 120,
+  // Set to 0 to disable the launch family (test: are its small, cap-limited
+  // trades worth their tx-fee share?).
+  launchMaxAgeSlots: 0,
   launchMaxCreatorBuySol: 2,
   launchMinBuyers: 3,
   launchStakeSol: 0.05,
