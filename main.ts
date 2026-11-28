@@ -1,13 +1,24 @@
-// Steady Scalp — a paper-trading bot for the pump.fun bonding-curve replay.
+// Steady Scalp v2 — a paper-trading bot for the pump.fun bonding-curve replay.
 //
-// Idea: the ranking is hourly Sharpe, not raw PnL, so the bot optimises for small,
-// steady, repeatable gains and hard-capped losses. It scalps short momentum bursts
-// on maturing curves: it buys only when the recent tape shows broad, accelerating
-// buy pressure with the price still near its window high, sizes every position the
-// same small amount, and exits on a tight take-profit, a tight stop-loss, a trailing
-// stop once ahead, a fade in flow, a big seller, or a short time limit — whichever
-// comes first. Most capital stays in cash, so hourly equity moves stay small and
-// smooth, and no single coin can dominate the run.
+// The ranking is hourly Sharpe, not raw PnL, so the bot optimises for steady,
+// repeatable gains with hard-capped losses. Two entry families, both found by
+// studying the dev window's tapes offline:
+//
+//   Breakout: a curve whose real SOL reserve first crosses 20 SOL has survived
+//     the launch chaos and gathered real attention; survivors tend to run on
+//     toward completion. Buy the cross with a normal stake.
+//
+//   Launch: a very young curve (under ~2 minutes old) whose creator bought
+//     little and where several unrelated wallets are already buying is a
+//     genuine launch, not a bundled dump. Buy it small; the per-reply size cap
+//     keeps the stake tiny on young curves anyway.
+//
+// Exits are the same for both: a tight stop-loss, a trailing stop that arms
+// once the position is ahead and locks in the run, a far take-profit, and a
+// short time limit. No fixed small take-profit: the dev data shows the edge
+// lives in the few coins that run a long way, while the stop and the trail
+// cap every loser. Most capital stays in cash, so hourly equity moves stay
+// small and smooth, and no single coin can dominate the run.
 //
 // Everything here is a pure function of the batches the harness sends: no clock,
 // no environment reads, no randomness, and iteration only over insertion-ordered
@@ -27,39 +38,24 @@ import {
 const SOL = 1_000_000_000; // lamports per SOL, as a plain number for arithmetic
 
 const PARAMS = {
-  // Entry: the tape window is the last WINDOW_TRADES trades on the curve.
-  windowTrades: 40,
-  // Net SOL bought (buys minus sells) over the window, in SOL.
-  minNetSol: 0.4,
-  minBuyTrades: 5,
-  minBuyers: 4,
-  // Price rise over the window: at least this, at most this (skip parabolas).
-  minPriceUp: 0.04,
-  maxPriceUp: 0.6,
-  // Price now must be at least this share of the window high (momentum intact).
-  nearHigh: 0.97,
-  // Largest single buyer's share of the window's buy SOL.
-  maxBuyerShare: 0.5,
-  // Real SOL reserve at decision time, in SOL.
-  minRealSol: 3,
-  maxRealSol: 100,
-  // Slots since the CreateEvent before an entry is allowed.
-  minAgeSlots: 240,
-  // Sizing: SOL per position; smallest single buy worth paying the tx fee for.
-  stakeSol: 0.1,
-  minBuySol: 0.02,
+  // Breakout entry: real SOL reserve crossing this (SOL) for the first time.
+  breakoutRealSol: 20,
+  breakoutStakeSol: 0.12,
+  // Launch entry: age at most this many slots, creator buys at most this
+  // much SOL in total, at least this many distinct non-creator buyers.
+  launchMaxAgeSlots: 120,
+  launchMaxCreatorBuySol: 2,
+  launchMinBuyers: 3,
+  launchStakeSol: 0.05,
+  // Smallest single buy worth paying the tx fee for.
+  minBuySol: 0.01,
   // Exits, as fractions of cost / peak value.
-  takeProfit: 0.12,
+  takeProfit: 1.0,
   stopLoss: 0.07,
   trailArm: 0.06,
   trailDrop: 0.04,
   // Slots a position may be held before it is sold regardless.
-  maxHoldSlots: 1500,
-  // Fade exit: net SOL over the last FADE_TRADES trades at or below this.
-  fadeTrades: 12,
-  fadeNetSol: -0.25,
-  // Exit at once when any single recorded sell is at least this big (SOL).
-  bigSellSol: 0.8,
+  maxHoldSlots: 3000,
   // After an exit, ignore the coin for this many slots; at most this many
   // entries per coin over the whole run.
   cooldownSlots: 300,
@@ -71,18 +67,20 @@ const PARAMS = {
 
 // ---------------------------------------------------------------- per-curve tape
 
-interface TapeTrade {
-  slot: number;
-  price: number; // SOL per token, from post-trade virtual reserves
-  buy: boolean;
-  sol: number; // SOL size of the trade
-  user: string;
-}
-
 interface CurveTape {
   createdSlot: number | null;
+  creator: string | null;
   complete: boolean;
-  trades: TapeTrade[];
+  /** Real SOL reserve at the latest known trade. */
+  realSol: number;
+  /** Whether the breakout entry already fired on this curve. */
+  breakoutFired: boolean;
+  /** Creator's total buys (SOL) since creation. */
+  creatorBuySol: number;
+  /** Distinct non-creator buyers seen. */
+  buyers: Set<string>;
+  /** Whether the launch entry already fired on this curve. */
+  launchFired: boolean;
   entries: number;
   lastExitSlot: number;
   lastBuyAttemptSlot: number;
@@ -103,8 +101,13 @@ function tapeOf(mint: Pubkey): CurveTape {
   if (t === undefined) {
     t = {
       createdSlot: null,
+      creator: null,
       complete: false,
-      trades: [],
+      realSol: 0,
+      breakoutFired: false,
+      creatorBuySol: 0,
+      buyers: new Set<string>(),
+      launchFired: false,
       entries: 0,
       lastExitSlot: -1_000_000_000,
       lastBuyAttemptSlot: -1_000_000_000,
@@ -120,41 +123,11 @@ function priceOf(virtualQuote: bigint, virtualToken: bigint): number {
   return Number(virtualQuote) / Number(virtualToken);
 }
 
-/** Net SOL flow and buyer stats over the last `n` trades of a tape. */
-function windowStats(t: CurveTape, n: number): {
-  netSol: number;
-  buySol: number;
-  buys: number;
-  buyers: Set<string>;
-  topBuyerSol: number;
-  priceStart: number;
-  priceHigh: number;
-} {
-  const trades = t.trades.slice(-n);
-  let netSol = 0;
-  let buySol = 0;
-  let buys = 0;
-  const buyers = new Set<string>();
-  const perBuyer = new Map<string, number>();
-  let priceStart = 0;
-  let priceHigh = 0;
-  for (let i = 0; i < trades.length; i++) {
-    const tr = trades[i]!;
-    if (i === 0) priceStart = tr.price;
-    if (tr.price > priceHigh) priceHigh = tr.price;
-    if (tr.buy) {
-      buys++;
-      buySol += tr.sol;
-      netSol += tr.sol;
-      buyers.add(tr.user);
-      perBuyer.set(tr.user, (perBuyer.get(tr.user) ?? 0) + tr.sol);
-    } else {
-      netSol -= tr.sol;
-    }
+function buyPendingOn(state: BotState, mint: Pubkey): boolean {
+  for (const po of state.pending.values()) {
+    if (po.order.side === 'buy' && po.order.mint === mint) return true;
   }
-  let topBuyerSol = 0;
-  for (const v of perBuyer.values()) if (v > topBuyerSol) topBuyerSol = v;
-  return { netSol, buySol, buys, buyers, topBuyerSol, priceStart, priceHigh };
+  return false;
 }
 
 // ---------------------------------------------------------------- the bot
@@ -173,23 +146,13 @@ await runBot({
       const t = tapeOf(e.mint);
       if (e.event === 'CreateEvent') {
         t.createdSlot = e.slot;
-        t.trades.push({
-          slot: e.slot,
-          price: priceOf(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves)),
-          buy: true,
-          sol: 0,
-          user: e.creator,
-        });
+        t.creator = e.creator;
       } else if (e.event === 'TradeEvent') {
-        t.trades.push({
-          slot: e.slot,
-          price: priceOf(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves)),
-          buy: e.is_buy,
-          sol: Number(BigInt(e.sol_amount)) / SOL,
-          user: e.user,
-        });
-        if (t.trades.length > p.windowTrades + 20) {
-          t.trades.splice(0, t.trades.length - (p.windowTrades + 20));
+        const sol = Number(BigInt(e.sol_amount)) / SOL;
+        t.realSol = Number(BigInt(e.real_quote_reserves)) / SOL;
+        if (e.is_buy) {
+          if (e.user === t.creator) t.creatorBuySol += sol;
+          else t.buyers.add(e.user);
         }
       } else {
         t.complete = true;
@@ -209,7 +172,7 @@ await runBot({
       const curve = state.curves.get(mint);
       if (curve === undefined) continue;
       const info = held.get(mint);
-      if (info === undefined) continue; // position we did not open (should not happen)
+      if (info === undefined) continue; // a position this bot did not open
       const price = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
       if (price <= 0) continue;
       const valueSol = (Number(pos.token_amount) * price) / SOL;
@@ -217,18 +180,6 @@ await runBot({
       if (costSol <= 0) continue;
       if (valueSol > info.peakValueSol) info.peakValueSol = valueSol;
       if (valueSol >= costSol * (1 + p.trailArm)) info.trailArmed = true;
-
-      const t = tapes.get(mint);
-      let fade = false;
-      let bigSell = false;
-      if (t !== undefined) {
-        const recent = windowStats(t, p.fadeTrades);
-        if (recent.netSol <= p.fadeNetSol) fade = true;
-        const last = t.trades.slice(-6);
-        for (const tr of last) {
-          if (!tr.buy && tr.sol >= p.bigSellSol) bigSell = true;
-        }
-      }
 
       const takeProfit = valueSol >= costSol * (1 + p.takeProfit);
       const stopLoss = valueSol <= costSol * (1 - p.stopLoss);
@@ -238,7 +189,7 @@ await runBot({
       // fill before sending another, so a failed sell can be retried instead
       // of stranding the position.
       if (batch.slot - info.exitSentSlot < 10) continue;
-      if (takeProfit || stopLoss || trailing || stale || fade || bigSell) {
+      if (takeProfit || stopLoss || trailing || stale) {
         if (orders.length >= maxOrders) break;
         orders.push({
           side: 'sell',
@@ -261,41 +212,34 @@ await runBot({
       seenThisBatch.add(mint);
       if (orders.length >= maxOrders || slots <= 0) break;
       if (state.positions.has(mint)) continue;
-      // state.pending is keyed by client_id, so scan its values for a buy
-      // already in flight on this mint.
-      let buyPending = false;
-      for (const po of state.pending.values()) {
-        if (po.order.side === 'buy' && po.order.mint === mint) {
-          buyPending = true;
-          break;
-        }
-      }
-      if (buyPending) continue;
+      if (buyPendingOn(state, mint)) continue;
       const t = tapes.get(mint);
       if (t === undefined || t.complete || t.createdSlot === null) continue;
       if (t.entries >= p.maxEntriesPerCoin) continue;
       if (batch.slot - t.lastExitSlot < p.cooldownSlots) continue;
       if (batch.slot - t.lastBuyAttemptSlot < 60) continue;
-      if (batch.slot - t.createdSlot < p.minAgeSlots) continue;
-      if (t.trades.length < p.windowTrades) continue;
-      const curve = state.curves.get(mint);
-      if (curve === undefined || curve.complete) continue;
-      const realSol = Number(curve.real_quote_reserves) / SOL;
-      if (realSol < p.minRealSol || realSol > p.maxRealSol) continue;
 
-      const w = windowStats(t, p.windowTrades);
-      const priceNow = t.trades[t.trades.length - 1]!.price;
-      if (w.priceStart <= 0 || priceNow <= 0) continue;
-      const priceUp = priceNow / w.priceStart - 1;
-      if (w.netSol < p.minNetSol) continue;
-      if (w.buys < p.minBuyTrades) continue;
-      if (w.buyers.size < p.minBuyers) continue;
-      if (priceUp < p.minPriceUp || priceUp > p.maxPriceUp) continue;
-      if (priceNow < w.priceHigh * p.nearHigh) continue;
-      if (w.buySol > 0 && w.topBuyerSol / w.buySol > p.maxBuyerShare) continue;
+      // Family 1 — breakout: real SOL first crossing the threshold.
+      let stakeSol = 0;
+      if (!t.breakoutFired && t.realSol >= p.breakoutRealSol) {
+        t.breakoutFired = true;
+        stakeSol = p.breakoutStakeSol;
+      } else if (
+        !t.launchFired &&
+        batch.slot - t.createdSlot <= p.launchMaxAgeSlots &&
+        t.creatorBuySol <= p.launchMaxCreatorBuySol &&
+        t.buyers.size >= p.launchMinBuyers &&
+        e.event === 'TradeEvent' &&
+        e.is_buy
+      ) {
+        // Family 2 — launch: young, creator bought little, several real buyers.
+        t.launchFired = true;
+        stakeSol = p.launchStakeSol;
+      }
+      if (stakeSol <= 0) continue;
 
       const capLamports = state.maxBuyLamports(mint);
-      const stakeLamports = BigInt(Math.round(p.stakeSol * SOL));
+      const stakeLamports = BigInt(Math.round(stakeSol * SOL));
       const amount = capLamports < stakeLamports ? capLamports : stakeLamports;
       const minBuyLamports = BigInt(Math.round(p.minBuySol * SOL));
       if (amount < minBuyLamports) continue;
@@ -318,14 +262,7 @@ await runBot({
     // ---- Housekeeping: drop held records whose position is gone. ----
     for (const mint of [...held.keys()]) {
       if (state.positions.has(mint)) continue;
-      let buyPending = false;
-      for (const po of state.pending.values()) {
-        if (po.order.side === 'buy' && po.order.mint === mint) {
-          buyPending = true;
-          break;
-        }
-      }
-      if (buyPending) continue;
+      if (buyPendingOn(state, mint)) continue;
       // The buy never filled, or the harness closed it: forget it.
       const t = tapes.get(mint);
       if (t !== undefined && batch.slot - t.lastBuyAttemptSlot > 120) held.delete(mint);
